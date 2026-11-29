@@ -1027,7 +1027,23 @@ document.addEventListener('DOMContentLoaded', () => {
     AppState.save();
     renderApp();
 
-    // Broadcast to real-time server
+    // 1. Broadcast directly to Cloud Realtime Channel (works 100% on Vercel across different devices)
+    const cloudTopic = 'gsa-gemini-' + (amb.gid || amb.id || 'rishi') + '-requests';
+    try {
+      fetch(`https://ntfy.sh/${cloudTopic}`, {
+        method: 'POST',
+        headers: {
+          'Title': 'New Certificate Request: ' + newReq.participantName,
+          'Tags': 'award,bell'
+        },
+        body: JSON.stringify({
+          action: 'new_request',
+          request: newReq
+        })
+      }).catch(() => {});
+    } catch (e) {}
+
+    // 2. Broadcast to /api/requests (Vercel Serverless / Local Python server)
     try {
       await fetch('/api/requests', {
         method: 'POST',
@@ -1130,6 +1146,22 @@ document.addEventListener('DOMContentLoaded', () => {
     const ambKey = req.ambassadorId || amb.id || 'rishi';
     const verifyLink = `${origin}${cleanPath}/?verify=${encodeURIComponent(req.verificationId)}&name=${encodeURIComponent(req.participantName || '')}&college=${encodeURIComponent(req.participantCollege || '')}&amb=${encodeURIComponent(ambKey)}&download=1`;
 
+    // 1. Broadcast approval to Cloud Realtime Channel (updates student screen in real time on Vercel)
+    const cloudTopic = 'gsa-gemini-' + (amb.gid || amb.id || 'rishi') + '-requests';
+    try {
+      fetch(`https://ntfy.sh/${cloudTopic}`, {
+        method: 'POST',
+        headers: {
+          'Title': 'Certificate Approved: ' + req.participantName,
+          'Tags': 'white_check_mark,tada'
+        },
+        body: JSON.stringify({
+          action: 'request_approved',
+          request: req
+        })
+      }).catch(() => {});
+    } catch (e) {}
+
     let serverResponse = null;
     try {
       const resp = await fetch('/api/requests/approve', {
@@ -1170,6 +1202,18 @@ document.addEventListener('DOMContentLoaded', () => {
     req.decidedAt = new Date().toISOString();
     AppState.save();
     renderApp();
+
+    const amb = (window.GSA_DATA.ambassadors || []).find(a => a.id === req.ambassadorId) || window.GSA_DATA.defaultProfile;
+    const cloudTopic = 'gsa-gemini-' + (amb.gid || amb.id || 'rishi') + '-requests';
+    try {
+      fetch(`https://ntfy.sh/${cloudTopic}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'request_rejected',
+          request: req
+        })
+      }).catch(() => {});
+    } catch (e) {}
 
     try {
       await fetch('/api/requests/reject', {
