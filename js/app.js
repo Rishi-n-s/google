@@ -1049,15 +1049,74 @@ document.addEventListener('DOMContentLoaded', () => {
     showToast('You can now submit a new certificate request.');
   };
 
+  async function renderCertificateToBase64(studentName, dateStr, signaturePath, signatureCrop) {
+    try {
+      const template = await loadCertificateImage(window.GSA_DATA.certificate.template);
+      await document.fonts.ready;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = template.naturalWidth;
+      canvas.height = template.naturalHeight;
+      const w = canvas.width;
+      const h = canvas.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(template, 0, 0, w, h);
+
+      const name = (studentName || 'Student Participant').trim();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = '#202124';
+      fitCertificateText(ctx, name, w * 0.62, Math.round(w * 0.026));
+      ctx.fillText(name, w / 2, h * 0.493);
+
+      ctx.font = `700 ${Math.round(w * 0.008)}px "Google Sans Certificate", "Outfit", sans-serif`;
+      ctx.fillText(dateStr, w * 0.185, h * 0.835);
+
+      if (signaturePath) {
+        const signature = await loadCertificateImage(signaturePath);
+        const crop = signatureCrop || getSignatureCrop(signature);
+        const maxWidth = w * 0.165;
+        const maxHeight = h * 0.09;
+        const scale = Math.min(maxWidth / crop.width, maxHeight / crop.height);
+        const signatureWidth = crop.width * scale;
+        const signatureHeight = crop.height * scale;
+        const signatureX = w * 0.814 - signatureWidth / 2;
+        const signatureY = h * 0.84 - signatureHeight;
+        const inkSignature = createInkSignature(signature, crop);
+        ctx.drawImage(inkSignature, signatureX, signatureY, signatureWidth, signatureHeight);
+      }
+
+      return canvas.toDataURL('image/png');
+    } catch (err) {
+      console.error('Error generating certificate base64:', err);
+      return null;
+    }
+  }
+
   window.approveCertRequest = async function(requestId) {
     const req = (AppState.certRequests || []).find(r => r.id === requestId);
     if (!req) return;
 
-    req.status = 'approved';
-    req.decidedAt = new Date().toISOString();
+    const ambId = req.ambassadorId || (AppState.session && AppState.session.ambassadorId) || 'rishi';
+    const amb = (window.GSA_DATA.ambassadors || []).find(a => a.id === ambId) || window.GSA_DATA.defaultProfile;
+    const certDate = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+
     if (!req.verificationId) {
       req.verificationId = 'GSA-PT-' + Math.random().toString(36).substring(2, 8).toUpperCase();
     }
+
+    showToast('Generating certificate artwork & preparing email...');
+
+    // Render certificate to base64 PNG
+    let certBase64 = null;
+    try {
+      certBase64 = await renderCertificateToBase64(req.participantName, certDate, amb.signature, amb.signatureCrop);
+    } catch (e) {
+      console.warn('Canvas render notice:', e);
+    }
+
+    req.status = 'approved';
+    req.decidedAt = new Date().toISOString();
 
     if (AppState.participant.certificateRequestId === requestId || AppState.participant.email === req.participantEmail) {
       AppState.participant.certificateIssued = true;
@@ -1066,18 +1125,34 @@ document.addEventListener('DOMContentLoaded', () => {
     AppState.save();
     renderApp();
 
-    // Real-time server push
+    let serverResponse = null;
     try {
-      await fetch('/api/requests/approve', {
+      const resp = await fetch('/api/requests/approve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: requestId })
+        body: JSON.stringify({
+          id: requestId,
+          verificationId: req.verificationId,
+          participantName: req.participantName,
+          participantEmail: req.participantEmail,
+          participantCollege: req.participantCollege,
+          ambassadorName: amb.name,
+          ambassadorGid: amb.gid,
+          ambassadorEmail: amb.email || '',
+          certificateImageBase64: certBase64
+        })
       });
+      serverResponse = await resp.json();
+      if (serverResponse && serverResponse.certificateUrl) {
+        req.certificateUrl = serverResponse.certificateUrl;
+        req.certificateFile = serverResponse.certificateFilename;
+        AppState.save();
+      }
     } catch (err) {
       console.warn('Approve sync notice:', err);
     }
 
-    openEmailDispatchModal(req);
+    openEmailDispatchModal(req, serverResponse);
   };
 
   window.rejectCertRequest = async function(requestId) {
@@ -1118,24 +1193,30 @@ document.addEventListener('DOMContentLoaded', () => {
     generateAndShowCertificate(req);
   };
 
-  window.openEmailDispatchModal = function(req) {
+  window.openEmailDispatchModal = function(req, serverResponse) {
     const ambId = req.ambassadorId || (AppState.session && AppState.session.ambassadorId) || 'rishi';
     const amb = (window.GSA_DATA.ambassadors || []).find(a => a.id === ambId) || window.GSA_DATA.defaultProfile;
     const modal = document.getElementById('portal-modal');
 
-    const subject = `Google Gemini Student Ambassador - Certificate of Participation Verified (${req.verificationId})`;
+    const certUrl = req.certificateUrl || (serverResponse && serverResponse.certificateUrl) || (window.location.origin + '/certificates/GSA_Certificate_' + (req.participantName || 'Participant').replace(/[^a-zA-Z0-9]/g, '_') + '_' + req.verificationId + '.png');
+    const emailResult = serverResponse && serverResponse.emailResult ? serverResponse.emailResult : null;
+
+    const subject = `Google Gemini Student Ambassador - Certificate of Participation (${req.verificationId})`;
     const emailBody = `Dear ${req.participantName},
 
-Congratulations! Your completion of the Google Gemini Campus Product Trial has been verified and approved.
+Congratulations! Your completion of the Google Gemini Campus Product Trial has been officially verified and approved.
 
-Certificate Details:
+CERTIFICATE DETAILS:
 • Recipient: ${req.participantName}
 • College / University: ${req.participantCollege}
 • Verification ID: ${req.verificationId}
 • Host Ambassador: ${amb.name} (GID: ${amb.gid})
 • Month Theme: Game On Night : Imagine The Impossible
 
-You can now log in to the Google Gemini Student Ambassador Portal to download your official certificate.
+DOWNLOAD YOUR OFFICIAL CERTIFICATE (High-Resolution PNG):
+${certUrl}
+
+Keep exploring and building with Google Gemini!
 
 Best regards,
 ${amb.name}
@@ -1148,15 +1229,15 @@ ${amb.email || ''}`;
     const gmailUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(req.participantEmail)}&su=${encodedSubject}&body=${encodedBody}`;
 
     modal.innerHTML = `
-      <div class="bg-white rounded-3xl max-w-xl w-full p-6 sm:p-8 shadow-2xl border border-gray-200 space-y-6 max-h-[95vh] overflow-y-auto animate-modal">
+      <div class="bg-white rounded-3xl max-w-2xl w-full p-6 sm:p-8 shadow-2xl border border-gray-200 space-y-6 max-h-[95vh] overflow-y-auto animate-modal">
         <div class="flex items-center justify-between pb-3 border-b border-gray-100">
           <div class="flex items-center gap-3">
             <span class="w-10 h-10 rounded-2xl bg-emerald-100 text-emerald-600 flex items-center justify-center shrink-0">
               <i data-lucide="check-circle" class="w-6 h-6"></i>
             </span>
             <div>
-              <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-600 block">Certificate Approved</span>
-              <h3 class="text-lg font-bold text-gray-900">Send to ${req.participantName}'s Email</h3>
+              <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-600 block">Certificate Approved &amp; Generated</span>
+              <h3 class="text-lg font-bold text-gray-900">Certificate Delivery for ${req.participantName}</h3>
             </div>
           </div>
           <button onclick="closeModal()" class="text-gray-400 hover:text-gray-600 p-1">
@@ -1164,31 +1245,73 @@ ${amb.email || ''}`;
           </button>
         </div>
 
-        <div class="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-2 text-xs">
-          <div class="flex items-center justify-between font-semibold text-emerald-900">
-            <span>Recipient Email:</span>
-            <span class="font-mono text-emerald-800">${req.participantEmail}</span>
+        <!-- Email Delivery Alert Banner -->
+        ${emailResult && emailResult.emailSent ? `
+          <div class="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-start gap-3">
+            <i data-lucide="mail-check" class="w-5 h-5 text-emerald-600 shrink-0 mt-0.5"></i>
+            <div>
+              <h4 class="font-bold text-sm text-emerald-900">Certificate Emailed to Student!</h4>
+              <p class="text-xs text-emerald-700 mt-0.5">The high-resolution certificate PNG was automatically attached and delivered directly to <strong>${req.participantEmail}</strong>.</p>
+            </div>
           </div>
-          <div class="flex items-center justify-between font-semibold text-emerald-900">
-            <span>Verification ID:</span>
-            <span class="font-mono text-emerald-800">${req.verificationId}</span>
+        ` : `
+          <div class="p-4 rounded-2xl bg-blue-50 border border-blue-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <i data-lucide="file-check" class="w-5 h-5 text-[#346BF1] shrink-0 mt-0.5"></i>
+              <div>
+                <h4 class="font-bold text-sm text-blue-900">Certificate PNG Generated &amp; Saved</h4>
+                <p class="text-xs text-blue-700 mt-0.5">Saved on server with direct link ready. Send via 1-click Gmail/Mail or configure automated SMTP delivery.</p>
+              </div>
+            </div>
+            <button onclick="openEmailSettingsModal()" class="px-3.5 py-1.5 rounded-xl bg-white border border-blue-200 hover:border-[#346BF1] text-[#346BF1] text-xs font-bold transition-colors shrink-0">
+              Configure SMTP
+            </button>
+          </div>
+        `}
+
+        <!-- Certificate File & Download Card -->
+        <div class="p-4 rounded-2xl bg-gray-50 border border-gray-200 space-y-3">
+          <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+            <div>
+              <span class="text-[10px] font-bold uppercase tracking-wider text-gray-400 block">Generated Certificate Attachment</span>
+              <span class="font-bold text-sm text-gray-900">Verification ID: ${req.verificationId}</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <a href="${certUrl}" download="GSA_Certificate_${(req.participantName || 'Participant').replace(/[^a-zA-Z0-9]/g, '_')}_${req.verificationId}.png" class="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:border-[#346BF1] text-xs font-bold text-[#346BF1] shadow-2xs flex items-center gap-1.5 transition-colors">
+                <i data-lucide="download" class="w-3.5 h-3.5"></i> Download PNG
+              </a>
+              <button onclick="previewCertForRequest('${req.id}')" class="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:border-[#346BF1] text-xs font-bold text-gray-700 shadow-2xs flex items-center gap-1.5 transition-colors">
+                <i data-lucide="eye" class="w-3.5 h-3.5"></i> Full View
+              </button>
+            </div>
+          </div>
+          <div class="p-2.5 rounded-xl bg-white border border-gray-200 flex items-center justify-between text-xs">
+            <span class="truncate font-mono text-gray-600 text-[11px] max-w-md">${certUrl}</span>
+            <button onclick="copyText('${certUrl}', 'Certificate Download Link')" class="text-[#346BF1] font-bold text-xs hover:underline shrink-0 ml-2">
+              Copy Link
+            </button>
           </div>
         </div>
 
-        <div class="space-y-2">
-          <label class="block text-xs font-bold uppercase tracking-wider text-gray-500">Email Draft Content:</label>
-          <div class="p-4 rounded-2xl bg-gray-50 border border-gray-200 text-xs font-mono text-gray-800 whitespace-pre-wrap max-h-48 overflow-y-auto select-all leading-relaxed">
+        <!-- Email Details & 1-Click Send -->
+        <div class="space-y-3">
+          <div class="flex items-center justify-between">
+            <label class="block text-xs font-bold uppercase tracking-wider text-gray-500">Email Draft with Attached Certificate Link:</label>
+            <span class="text-xs font-medium text-gray-500">To: <strong>${req.participantEmail}</strong></span>
+          </div>
+          <div class="p-4 rounded-2xl bg-gray-50 border border-gray-200 text-xs font-mono text-gray-800 whitespace-pre-wrap max-h-36 overflow-y-auto select-all leading-relaxed">
 ${emailBody}
           </div>
         </div>
 
-        <div class="space-y-3 pt-2">
+        <!-- Action Buttons -->
+        <div class="space-y-2 pt-1">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <a href="${mailtoUrl}" class="px-4 py-2.5 rounded-xl bg-[#346BF1] hover:bg-[#2851C6] text-white text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition-colors">
-              <i data-lucide="mail" class="w-4 h-4"></i> Open in Default Mail
+            <a href="${gmailUrl}" target="_blank" rel="noopener noreferrer" class="px-4 py-2.5 rounded-xl bg-[#346BF1] hover:bg-[#2851C6] text-white text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition-colors">
+              <i data-lucide="external-link" class="w-4 h-4"></i> Open in Gmail Web (with link)
             </a>
-            <a href="${gmailUrl}" target="_blank" rel="noopener noreferrer" class="px-4 py-2.5 rounded-xl bg-white border border-[#346BF1] text-[#346BF1] hover:bg-blue-50 text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition-colors">
-              <i data-lucide="external-link" class="w-4 h-4"></i> Open in Gmail Web
+            <a href="${mailtoUrl}" class="px-4 py-2.5 rounded-xl bg-white border border-[#346BF1] text-[#346BF1] hover:bg-blue-50 text-xs font-bold shadow-xs flex items-center justify-center gap-2 transition-colors">
+              <i data-lucide="mail" class="w-4 h-4"></i> Open in Default Mail App
             </a>
           </div>
 
@@ -1196,8 +1319,8 @@ ${emailBody}
             <button onclick="copyEmailDraft('${req.id}')" class="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold flex items-center gap-1.5 transition-colors">
               <i data-lucide="copy" class="w-3.5 h-3.5"></i> Copy Email Text
             </button>
-            <button onclick="previewCertForRequest('${req.id}')" class="px-4 py-2 rounded-xl border border-gray-200 hover:border-gray-300 text-gray-700 text-xs font-semibold flex items-center gap-1.5 transition-colors">
-              <i data-lucide="award" class="w-3.5 h-3.5"></i> View Certificate Artwork
+            <button onclick="openEmailSettingsModal()" class="px-4 py-2 rounded-xl border border-gray-200 hover:border-gray-300 text-gray-700 text-xs font-semibold flex items-center gap-1.5 transition-colors">
+              <i data-lucide="settings" class="w-3.5 h-3.5 text-[#346BF1]"></i> Configure Automated SMTP
             </button>
           </div>
         </div>
@@ -1211,7 +1334,204 @@ ${emailBody}
   window.openEmailDispatchModalById = function(requestId) {
     const req = (AppState.certRequests || []).find(r => r.id === requestId);
     if (!req) return;
-    openEmailDispatchModal(req);
+    openEmailDispatchModal(req, null);
+  };
+
+  window.openEmailSettingsModal = async function() {
+    let currentConfig = {
+      enabled: false,
+      smtp_server: 'smtp.gmail.com',
+      smtp_port: 587,
+      use_tls: true,
+      smtp_user: '',
+      has_password: false,
+      sender_name: 'Google Gemini Student Ambassador Program',
+      sender_email: ''
+    };
+
+    try {
+      const res = await fetch('/api/email-config');
+      if (res.ok) {
+        currentConfig = await res.json();
+      }
+    } catch(e) {}
+
+    const modal = document.getElementById('portal-modal');
+
+    modal.innerHTML = `
+      <div class="bg-white rounded-3xl max-w-xl w-full p-6 sm:p-8 shadow-2xl border border-gray-200 space-y-6 max-h-[95vh] overflow-y-auto animate-modal">
+        <div class="flex items-center justify-between pb-3 border-b border-gray-100">
+          <div class="flex items-center gap-3">
+            <span class="w-10 h-10 rounded-2xl bg-blue-100 text-[#346BF1] flex items-center justify-center shrink-0">
+              <i data-lucide="mail-cog" class="w-6 h-6"></i>
+            </span>
+            <div>
+              <h3 class="text-lg font-bold text-gray-900">Automated Email &amp; SMTP Settings</h3>
+              <p class="text-xs text-gray-500">Configure your email to automatically send certificates as PNG attachments directly to students.</p>
+            </div>
+          </div>
+          <button onclick="closeModal()" class="text-gray-400 hover:text-gray-600 p-1">
+            <i data-lucide="x" class="w-6 h-6"></i>
+          </button>
+        </div>
+
+        <form onsubmit="saveEmailSettings(event)" class="space-y-4 text-xs">
+          <label class="flex items-center gap-3 p-3.5 rounded-2xl bg-blue-50/50 border border-blue-100 cursor-pointer">
+            <input type="checkbox" id="smtp-enabled" ${currentConfig.enabled ? 'checked' : ''} class="w-4 h-4 accent-[#346BF1]">
+            <div>
+              <span class="font-bold text-sm text-gray-900 block">Enable Automated Certificate Email Delivery</span>
+              <span class="text-[11px] text-gray-500">When enabled, approving a certificate immediately emails the student with the PNG file attached.</span>
+            </div>
+          </label>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block font-semibold text-gray-700 mb-1">SMTP Server:</label>
+              <input type="text" id="smtp-server" value="${currentConfig.smtp_server || 'smtp.gmail.com'}" placeholder="smtp.gmail.com" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-sm outline-none focus:border-[#346BF1]">
+            </div>
+            <div>
+              <label class="block font-semibold text-gray-700 mb-1">SMTP Port:</label>
+              <input type="number" id="smtp-port" value="${currentConfig.smtp_port || 587}" placeholder="587" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-sm outline-none focus:border-[#346BF1]">
+            </div>
+          </div>
+
+          <div>
+            <label class="block font-semibold text-gray-700 mb-1">Sender Email / Username:</label>
+            <input type="email" id="smtp-user" value="${currentConfig.smtp_user || ''}" placeholder="your.ambassador.email@gmail.com" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-sm outline-none focus:border-[#346BF1]">
+          </div>
+
+          <div>
+            <label class="block font-semibold text-gray-700 mb-1">
+              Google App Password / SMTP Password:
+              ${currentConfig.has_password ? '<span class="text-emerald-600 font-normal ml-1">(Password saved)</span>' : ''}
+            </label>
+            <input type="password" id="smtp-password" placeholder="${currentConfig.has_password ? '••••••••••••••••' : 'Enter 16-character App Password'}" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-sm outline-none focus:border-[#346BF1]">
+            <p class="text-[11px] text-gray-500 mt-1">
+              For Gmail, use a 16-character <strong>App Password</strong> generated at <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer" class="text-[#346BF1] underline">Google Account Security &gt; App Passwords</a>.
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block font-semibold text-gray-700 mb-1">Sender Display Name:</label>
+              <input type="text" id="smtp-sender-name" value="${currentConfig.sender_name || 'Google Gemini Student Ambassador Program'}" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-sm outline-none focus:border-[#346BF1]">
+            </div>
+            <div>
+              <label class="block font-semibold text-gray-700 mb-1">Test Recipient Email (Optional):</label>
+              <input type="email" id="smtp-test-email" placeholder="test@gmail.com" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-sm outline-none focus:border-[#346BF1]">
+            </div>
+          </div>
+
+          <p id="smtp-status-message" class="text-xs font-semibold min-h-[16px] text-gray-600"></p>
+
+          <div class="flex items-center justify-between pt-2 border-t border-gray-100">
+            <button type="button" onclick="testEmailConnection()" class="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold transition-colors flex items-center gap-1.5">
+              <i data-lucide="send" class="w-3.5 h-3.5"></i> Send Test Email
+            </button>
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl text-gray-500 hover:bg-gray-100 font-semibold text-xs transition-colors">Cancel</button>
+              <button type="submit" class="px-6 py-2.5 rounded-xl bg-[#346BF1] hover:bg-[#2851C6] text-white font-bold text-xs shadow-xs transition-colors">
+                Save Email Settings
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    `;
+
+    modal.classList.remove('hidden');
+    lucide.createIcons();
+  };
+
+  window.saveEmailSettings = async function(event) {
+    if (event) event.preventDefault();
+    const statusMsg = document.getElementById('smtp-status-message');
+    if (statusMsg) statusMsg.textContent = 'Saving configuration...';
+
+    const enabled = document.getElementById('smtp-enabled').checked;
+    const smtpServer = document.getElementById('smtp-server').value.trim();
+    const smtpPort = document.getElementById('smtp-port').value.trim();
+    const smtpUser = document.getElementById('smtp-user').value.trim();
+    const smtpPassword = document.getElementById('smtp-password').value.trim();
+    const senderName = document.getElementById('smtp-sender-name').value.trim();
+
+    try {
+      const resp = await fetch('/api/email-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled,
+          smtp_server: smtpServer,
+          smtp_port: smtpPort,
+          smtp_user: smtpUser,
+          smtp_password: smtpPassword,
+          sender_name: senderName
+        })
+      });
+      const data = await resp.json();
+      if (data.success) {
+        showToast('Email & SMTP settings saved successfully!');
+        closeModal();
+      } else {
+        if (statusMsg) statusMsg.textContent = 'Error saving settings.';
+      }
+    } catch(err) {
+      if (statusMsg) statusMsg.textContent = 'Server connection error.';
+    }
+  };
+
+  window.testEmailConnection = async function() {
+    const testEmail = document.getElementById('smtp-test-email').value.trim();
+    const statusMsg = document.getElementById('smtp-status-message');
+    if (!testEmail || !testEmail.includes('@')) {
+      if (statusMsg) {
+        statusMsg.className = 'text-xs font-semibold text-red-600';
+        statusMsg.textContent = 'Enter a valid Test Recipient Email above.';
+      }
+      return;
+    }
+
+    if (statusMsg) {
+      statusMsg.className = 'text-xs font-semibold text-[#346BF1] animate-pulse';
+      statusMsg.textContent = 'Testing SMTP connection and sending test email...';
+    }
+
+    const enabled = document.getElementById('smtp-enabled').checked;
+    const smtpServer = document.getElementById('smtp-server').value.trim();
+    const smtpPort = document.getElementById('smtp-port').value.trim();
+    const smtpUser = document.getElementById('smtp-user').value.trim();
+    const smtpPassword = document.getElementById('smtp-password').value.trim();
+    const senderName = document.getElementById('smtp-sender-name').value.trim();
+
+    try {
+      const resp = await fetch('/api/email-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          smtp_server: smtpServer,
+          smtp_port: smtpPort,
+          smtp_user: smtpUser,
+          smtp_password: smtpPassword,
+          sender_name: senderName,
+          test_recipient: testEmail
+        })
+      });
+      const data = await resp.json();
+      if (data.testResult && data.testResult.emailSent) {
+        statusMsg.className = 'text-xs font-semibold text-emerald-600';
+        statusMsg.textContent = `Success! Test email delivered to ${testEmail}!`;
+        showToast('Test email sent successfully!');
+      } else {
+        statusMsg.className = 'text-xs font-semibold text-red-600';
+        statusMsg.textContent = data.testResult?.message || data.testResult?.error || 'SMTP delivery failed. Check credentials.';
+      }
+    } catch(err) {
+      if (statusMsg) {
+        statusMsg.className = 'text-xs font-semibold text-red-600';
+        statusMsg.textContent = 'Server connection error: ' + err.message;
+      }
+    }
   };
 
   window.copyEmailDraft = function(requestId) {
@@ -1865,11 +2185,15 @@ ${amb.email || ''}`;
 
         <!-- Requests List -->
         <div class="bg-white rounded-3xl p-6 sm:p-8 border border-gray-200 shadow-sm space-y-6">
-          <div class="flex items-center justify-between pb-3 border-b border-gray-100">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-gray-100 gap-3">
             <div>
               <h2 class="text-lg font-bold text-gray-900">Participant Requests (${myRequests.length})</h2>
               <p class="text-xs text-gray-500">Host Ambassador: <strong class="text-gray-700">${currentAmb.name}</strong> (GID: ${currentAmb.gid})</p>
             </div>
+            <button onclick="openEmailSettingsModal()" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 text-xs font-semibold shadow-xs transition-colors self-start sm:self-auto cursor-pointer">
+              <i data-lucide="settings" class="w-4 h-4 text-[#346BF1]"></i>
+              <span>Email & SMTP Settings</span>
+            </button>
           </div>
 
           ${myRequests.length === 0 ? `

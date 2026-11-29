@@ -1,0 +1,9 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local certificate outputs & email logs
+certificates/*.png
+!certificates/.gitkeep
+email_logs.json
