@@ -948,7 +948,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   window.updateParticipantField = function(field, val) {
     AppState.participant[field] = val;
-    AppState.save();
+    localStorage.setItem('GSA_PARTICIPANT', JSON.stringify(AppState.participant));
   };
 
   function getCertRequestStatusRaw(requestId) {
@@ -2674,21 +2674,25 @@ ${amb.email || ''}`;
   }
 
   function mergeRequests(incomingList) {
-    if (!Array.isArray(incomingList)) return;
+    if (!Array.isArray(incomingList) || incomingList.length === 0) return;
     let changed = false;
     const local = AppState.certRequests || [];
     const map = new Map();
-    local.forEach(r => map.set(r.id, r));
+    local.forEach(r => { if (r && r.id) map.set(r.id, r); });
 
     incomingList.forEach(item => {
+      if (!item || !item.id) return;
       const existing = map.get(item.id);
-      if (!existing || existing.status !== item.status || existing.decidedAt !== item.decidedAt || existing.verificationId !== item.verificationId) {
-        map.set(item.id, { ...(existing || {}), ...item });
+      if (!existing) {
+        map.set(item.id, item);
+        changed = true;
+      } else if (existing.status !== item.status || existing.decidedAt !== item.decidedAt || existing.verificationId !== item.verificationId) {
+        map.set(item.id, { ...existing, ...item });
         changed = true;
       }
     });
 
-    if (changed || local.length !== map.size) {
+    if (changed) {
       AppState.certRequests = Array.from(map.values());
       // Check if current participant's request got approved
       if (AppState.participant && AppState.participant.certificateRequestId) {
@@ -2699,7 +2703,22 @@ ${amb.email || ''}`;
         }
       }
       AppState.save();
-      renderApp();
+
+      // PROTECT ACTIVE USER INPUT:
+      // NEVER trigger renderApp while the user is typing in ANY form field, input, or textarea!
+      const activeEl = document.activeElement;
+      const isUserTyping = activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+      if (isUserTyping) return;
+
+      // Only re-render if user is logged in and actively viewing requests or participant dashboard
+      if (AppState.session) {
+        if (AppState.role === 'ambassador' && AppState.currentTab === 'requests') {
+          renderApp();
+        } else if (AppState.role === 'participant') {
+          renderApp();
+        }
+      }
+      // If NOT logged in (login gate), NEVER re-render!
     }
   }
 
@@ -2727,7 +2746,9 @@ ${amb.email || ''}`;
                   if (AppState.participant && (AppState.participant.certificateRequestId === payload.request.id || AppState.participant.email === payload.request.participantEmail)) {
                     AppState.participant.certificateIssued = true;
                     AppState.save();
-                    renderApp();
+                    const activeEl = document.activeElement;
+                    const isUserTyping = activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+                    if (!isUserTyping) renderApp();
                     showToast(`Congratulations! ${payload.request.ambassadorName || 'Your Ambassador'} approved your certificate!`);
                   }
                 }
@@ -2764,7 +2785,9 @@ ${amb.email || ''}`;
             if (AppState.participant && (AppState.participant.certificateRequestId === req.id || AppState.participant.email === req.participantEmail)) {
               AppState.participant.certificateIssued = true;
               AppState.save();
-              renderApp();
+              const activeEl = document.activeElement;
+              const isUserTyping = activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+              if (!isUserTyping) renderApp();
               showToast(`Congratulations! ${req.ambassadorName} approved your certificate!`);
             }
           } catch(err) {}
@@ -2778,15 +2801,24 @@ ${amb.email || ''}`;
       } catch(e) {}
     }
 
-    // 4. Polling interval every 2.5s to ensure consistency
-    setInterval(fetchRequestsFromServer, 2500);
+    // 4. Polling interval: Only poll when document is visible and user is NOT typing
+    setInterval(() => {
+      if (document.hidden) return;
+      const activeEl = document.activeElement;
+      if (activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) return;
+      fetchRequestsFromServer();
+    }, 15000);
 
-    // 5. Same-browser storage sync
+    // 5. Same-browser storage sync (guarded against active user typing)
     window.addEventListener('storage', function(e) {
       if (e.key === 'GSA_CERT_REQUESTS') {
         try {
           AppState.certRequests = JSON.parse(e.newValue || '[]');
-          renderApp();
+          const activeEl = document.activeElement;
+          const isUserTyping = activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+          if (!isUserTyping && AppState.session && AppState.currentTab === 'requests') {
+            renderApp();
+          }
         } catch(err) {}
       }
     });
