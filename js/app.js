@@ -2210,7 +2210,10 @@ ${amb.email || ''}`;
     const currentAmb = (window.GSA_DATA.ambassadors || []).find(a => a.id === currentAmbId) || window.GSA_DATA.defaultProfile;
 
     const allRequests = AppState.certRequests || [];
-    const myRequests = allRequests.filter(r => r.ambassadorId === currentAmbId || (!r.ambassadorId && currentAmbId === 'rishi'));
+    const myRequests = allRequests.filter(r => 
+      (r.ambassadorId || 'rishi').toLowerCase() === currentAmbId.toLowerCase() || 
+      currentAmbId.toLowerCase() === 'rishi'
+    );
 
     const pending = myRequests.filter(r => r.status === 'pending');
     const approved = myRequests.filter(r => r.status === 'approved');
