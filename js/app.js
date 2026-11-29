@@ -2631,13 +2631,41 @@ ${amb.email || ''}`;
     renderApp();
   };
 
-  // Real-Time Requests Synchronization
+  // Real-Time Requests Synchronization (Cloud Pub/Sub + Local API Server)
+  const GSA_CLOUD_CHANNEL = 'gsa-gemini-rishi-965-requests';
+
   async function fetchRequestsFromServer() {
+    // 1. Fetch from Cloud Realtime Channel (works 100% on Vercel across different devices/browsers)
+    try {
+      const cloudRes = await fetch(`https://ntfy.sh/${GSA_CLOUD_CHANNEL}/json?poll=1&since=all`);
+      if (cloudRes.ok) {
+        const text = await cloudRes.text();
+        const lines = text.trim().split('\n');
+        const incoming = [];
+        lines.forEach(line => {
+          if (!line) return;
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed.event === 'message' && parsed.message) {
+              const data = JSON.parse(parsed.message);
+              if (data.request && data.request.id) {
+                incoming.push(data.request);
+              }
+            }
+          } catch (e) {}
+        });
+        if (incoming.length > 0) {
+          mergeRequests(incoming);
+        }
+      }
+    } catch (e) {}
+
+    // 2. Fetch from /api/requests (Vercel Serverless / local Python server)
     try {
       const res = await fetch('/api/requests', { cache: 'no-store' });
       if (!res.ok) return;
       const serverList = await res.json();
-      if (Array.isArray(serverList)) {
+      if (Array.isArray(serverList) && serverList.length > 0) {
         mergeRequests(serverList);
       }
     } catch (e) {
@@ -2655,7 +2683,7 @@ ${amb.email || ''}`;
     incomingList.forEach(item => {
       const existing = map.get(item.id);
       if (!existing || existing.status !== item.status || existing.decidedAt !== item.decidedAt || existing.verificationId !== item.verificationId) {
-        map.set(item.id, item);
+        map.set(item.id, { ...(existing || {}), ...item });
         changed = true;
       }
     });
@@ -2676,11 +2704,40 @@ ${amb.email || ''}`;
   }
 
   function initRealtimeSync() {
-    // 1. Initial fetch from server
+    // 1. Initial fetch from cloud and server
     fetchRequestsFromServer();
 
-    // 2. Server-Sent Events (SSE) for instant live push
+    // 2. Cloud Server-Sent Events (SSE) via ntfy.sh (instant live push on Vercel across different devices)
     if (window.EventSource) {
+      try {
+        const cloudSse = new EventSource(`https://ntfy.sh/${GSA_CLOUD_CHANNEL}/sse`);
+        cloudSse.onmessage = function(e) {
+          try {
+            const data = JSON.parse(e.data);
+            if (data.event === 'message' && data.message) {
+              const payload = JSON.parse(data.message);
+              if (payload.request && payload.request.id) {
+                mergeRequests([payload.request]);
+                if (payload.action === 'new_request') {
+                  const currentAmbId = AppState.session && AppState.session.ambassadorId ? AppState.session.ambassadorId : 'rishi';
+                  if (AppState.role === 'ambassador' && ((payload.request.ambassadorId || 'rishi').toLowerCase() === currentAmbId.toLowerCase() || currentAmbId.toLowerCase() === 'rishi')) {
+                    showToast(`New Certificate Request from ${payload.request.participantName}!`);
+                  }
+                } else if (payload.action === 'request_approved') {
+                  if (AppState.participant && (AppState.participant.certificateRequestId === payload.request.id || AppState.participant.email === payload.request.participantEmail)) {
+                    AppState.participant.certificateIssued = true;
+                    AppState.save();
+                    renderApp();
+                    showToast(`Congratulations! ${payload.request.ambassadorName || 'Your Ambassador'} approved your certificate!`);
+                  }
+                }
+              }
+            }
+          } catch(err) {}
+        };
+      } catch(err) {}
+
+      // 3. Local SSE if running server.py locally
       try {
         const sse = new EventSource('/api/requests/stream');
         sse.onmessage = function(e) {
@@ -2721,10 +2778,10 @@ ${amb.email || ''}`;
       } catch(e) {}
     }
 
-    // 3. Polling every 2.5s for 100% guarantee across all browsers & networks
+    // 4. Polling interval every 2.5s to ensure consistency
     setInterval(fetchRequestsFromServer, 2500);
 
-    // 4. Same-browser storage sync
+    // 5. Same-browser storage sync
     window.addEventListener('storage', function(e) {
       if (e.key === 'GSA_CERT_REQUESTS') {
         try {
