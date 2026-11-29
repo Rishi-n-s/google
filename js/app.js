@@ -1125,6 +1125,11 @@ document.addEventListener('DOMContentLoaded', () => {
     AppState.save();
     renderApp();
 
+    const origin = window.location.origin;
+    const cleanPath = window.location.pathname.replace(/\/+$/, '');
+    const ambKey = req.ambassadorId || amb.id || 'rishi';
+    const verifyLink = `${origin}${cleanPath}/?verify=${encodeURIComponent(req.verificationId)}&name=${encodeURIComponent(req.participantName || '')}&college=${encodeURIComponent(req.participantCollege || '')}&amb=${encodeURIComponent(ambKey)}&download=1`;
+
     let serverResponse = null;
     try {
       const resp = await fetch('/api/requests/approve', {
@@ -1139,7 +1144,8 @@ document.addEventListener('DOMContentLoaded', () => {
           ambassadorName: amb.name,
           ambassadorGid: amb.gid,
           ambassadorEmail: amb.email || '',
-          certificateImageBase64: certBase64
+          certificateImageBase64: certBase64,
+          verifyUrl: verifyLink
         })
       });
       serverResponse = await resp.json();
@@ -1193,12 +1199,38 @@ document.addEventListener('DOMContentLoaded', () => {
     generateAndShowCertificate(req);
   };
 
+  window.downloadCertForRequest = async function(requestId) {
+    const req = (AppState.certRequests || []).find(r => r.id === requestId);
+    if (!req) return;
+    const ambId = req.ambassadorId || (AppState.session && AppState.session.ambassadorId) || 'rishi';
+    const amb = (window.GSA_DATA.ambassadors || []).find(a => a.id === ambId) || window.GSA_DATA.defaultProfile;
+    try {
+      showToast('Rendering high-res certificate...');
+      const base64 = await renderCertificateToBase64(req, amb);
+      const safeName = (req.participantName || 'Participant').replace(/[^a-zA-Z0-9]/g, '_');
+      const a = document.createElement('a');
+      a.href = base64;
+      a.download = `GSA_Certificate_${safeName}_${req.verificationId}.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showToast('Certificate PNG downloaded!');
+    } catch (err) {
+      console.warn('Direct canvas download fallback:', err);
+      previewCertForRequest(requestId);
+    }
+  };
+
   window.openEmailDispatchModal = function(req, serverResponse) {
     const ambId = req.ambassadorId || (AppState.session && AppState.session.ambassadorId) || 'rishi';
     const amb = (window.GSA_DATA.ambassadors || []).find(a => a.id === ambId) || window.GSA_DATA.defaultProfile;
     const modal = document.getElementById('portal-modal');
 
-    const certUrl = req.certificateUrl || (serverResponse && serverResponse.certificateUrl) || (window.location.origin + '/certificates/GSA_Certificate_' + (req.participantName || 'Participant').replace(/[^a-zA-Z0-9]/g, '_') + '_' + req.verificationId + '.png');
+    // Generate reliable, 100% free web verification link that works seamlessly on Vercel and any host
+    const origin = window.location.origin;
+    const cleanPath = window.location.pathname.replace(/\/+$/, '');
+    const ambKey = req.ambassadorId || amb.id || 'rishi';
+    const certUrl = `${origin}${cleanPath}/?verify=${encodeURIComponent(req.verificationId)}&name=${encodeURIComponent(req.participantName || '')}&college=${encodeURIComponent(req.participantCollege || '')}&amb=${encodeURIComponent(ambKey)}&download=1`;
     const emailResult = serverResponse && serverResponse.emailResult ? serverResponse.emailResult : null;
 
     const subject = `Google Gemini Student Ambassador - Certificate of Participation (${req.verificationId})`;
@@ -1213,7 +1245,7 @@ CERTIFICATE DETAILS:
 • Host Ambassador: ${amb.name} (GID: ${amb.gid})
 • Month Theme: Game On Night : Imagine The Impossible
 
-DOWNLOAD YOUR OFFICIAL CERTIFICATE (High-Resolution PNG):
+VIEW & DOWNLOAD YOUR OFFICIAL CERTIFICATE:
 ${certUrl}
 
 Keep exploring and building with Google Gemini!
@@ -1259,8 +1291,8 @@ ${amb.email || ''}`;
             <div class="flex items-start gap-3">
               <i data-lucide="file-check" class="w-5 h-5 text-[#346BF1] shrink-0 mt-0.5"></i>
               <div>
-                <h4 class="font-bold text-sm text-blue-900">Certificate PNG Generated &amp; Saved</h4>
-                <p class="text-xs text-blue-700 mt-0.5">Saved on server with direct link ready. Send via 1-click Gmail/Mail or configure automated SMTP delivery.</p>
+                <h4 class="font-bold text-sm text-blue-900">Certificate Ready &amp; Verified</h4>
+                <p class="text-xs text-blue-700 mt-0.5">Direct link and PNG export ready. Send via 1-click Gmail or configure automated SMTP delivery.</p>
               </div>
             </div>
             <button onclick="openEmailSettingsModal()" class="px-3.5 py-1.5 rounded-xl bg-white border border-blue-200 hover:border-[#346BF1] text-[#346BF1] text-xs font-bold transition-colors shrink-0">
@@ -1273,23 +1305,29 @@ ${amb.email || ''}`;
         <div class="p-4 rounded-2xl bg-gray-50 border border-gray-200 space-y-3">
           <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
             <div>
-              <span class="text-[10px] font-bold uppercase tracking-wider text-gray-400 block">Generated Certificate Attachment</span>
+              <span class="text-[10px] font-bold uppercase tracking-wider text-gray-400 block">Certificate &amp; Verification Link</span>
               <span class="font-bold text-sm text-gray-900">Verification ID: ${req.verificationId}</span>
             </div>
             <div class="flex items-center gap-2">
-              <a href="${certUrl}" download="GSA_Certificate_${(req.participantName || 'Participant').replace(/[^a-zA-Z0-9]/g, '_')}_${req.verificationId}.png" class="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:border-[#346BF1] text-xs font-bold text-[#346BF1] shadow-2xs flex items-center gap-1.5 transition-colors">
+              <button onclick="downloadCertForRequest('${req.id}')" class="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:border-[#346BF1] text-xs font-bold text-[#346BF1] shadow-2xs flex items-center gap-1.5 transition-colors cursor-pointer">
                 <i data-lucide="download" class="w-3.5 h-3.5"></i> Download PNG
-              </a>
-              <button onclick="previewCertForRequest('${req.id}')" class="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:border-[#346BF1] text-xs font-bold text-gray-700 shadow-2xs flex items-center gap-1.5 transition-colors">
+              </button>
+              <button onclick="previewCertForRequest('${req.id}')" class="px-3 py-1.5 rounded-xl bg-white border border-gray-200 hover:border-[#346BF1] text-xs font-bold text-gray-700 shadow-2xs flex items-center gap-1.5 transition-colors cursor-pointer">
                 <i data-lucide="eye" class="w-3.5 h-3.5"></i> Full View
               </button>
             </div>
           </div>
-          <div class="p-2.5 rounded-xl bg-white border border-gray-200 flex items-center justify-between text-xs">
+          <div class="p-2.5 rounded-xl bg-white border border-gray-200 flex items-center justify-between text-xs gap-2">
             <span class="truncate font-mono text-gray-600 text-[11px] max-w-md">${certUrl}</span>
-            <button onclick="copyText('${certUrl}', 'Certificate Download Link')" class="text-[#346BF1] font-bold text-xs hover:underline shrink-0 ml-2">
-              Copy Link
-            </button>
+            <div class="flex items-center gap-2 shrink-0">
+              <a href="${certUrl}" target="_blank" class="text-[#346BF1] font-bold text-xs hover:underline">
+                Test Link
+              </a>
+              <span class="text-gray-300">|</span>
+              <button onclick="copyText('${certUrl}', 'Certificate Download Link')" class="text-[#346BF1] font-bold text-xs hover:underline shrink-0 cursor-pointer">
+                Copy Link
+              </button>
+            </div>
           </div>
         </div>
 
@@ -2650,7 +2688,43 @@ ${amb.email || ''}`;
     });
   }
 
+  // Handle URL Certificate Verification Link (e.g. from student email on Vercel or any browser)
+  function handleUrlVerification() {
+    const params = new URLSearchParams(window.location.search);
+    const verifyId = params.get('verify') || params.get('cert') || params.get('verificationId');
+    if (verifyId) {
+      const studentName = params.get('name') || '';
+      const college = params.get('college') || '';
+      const ambId = params.get('amb') || params.get('ambassadorId') || 'rishi';
+      const autoDownload = params.get('download') === '1';
+
+      const foundReq = (AppState.certRequests || []).find(r => r.verificationId === verifyId);
+      const customData = {
+        participantName: studentName || (foundReq && foundReq.participantName) || 'Student Participant',
+        participantCollege: college || (foundReq && foundReq.participantCollege) || 'Institution Participant',
+        verificationId: verifyId,
+        ambassadorId: ambId || (foundReq && foundReq.ambassadorId) || 'rishi',
+        decidedAt: (foundReq && foundReq.decidedAt) || new Date().toISOString()
+      };
+
+      setTimeout(() => {
+        generateAndShowCertificate(customData);
+        if (autoDownload) {
+          const downloadTimer = setInterval(() => {
+            const btn = document.getElementById('download-certificate');
+            if (btn && !btn.disabled) {
+              clearInterval(downloadTimer);
+              downloadCertificateCanvas();
+            }
+          }, 350);
+          setTimeout(() => clearInterval(downloadTimer), 4500);
+        }
+      }, 300);
+    }
+  }
+
   // Initial App Render & Real-time Boot
   renderApp();
   initRealtimeSync();
+  handleUrlVerification();
 });

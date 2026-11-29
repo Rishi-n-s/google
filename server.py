@@ -485,7 +485,7 @@ class GSAHandler(http.server.SimpleHTTPRequestHandler):
             cert_filename = f"GSA_Certificate_{safe_name}_{ver_id}.png"
 
             host_header = self.headers.get("Host", f"localhost:{PORT}")
-            cert_url = f"http://{host_header}/certificates/{cert_filename}"
+            cert_url = payload.get("verifyUrl") or f"http://{host_header}/certificates/{cert_filename}"
             target["certificateUrl"] = cert_url
 
             cert_b64 = payload.get("certificateImageBase64") or payload.get("certificateBase64")
